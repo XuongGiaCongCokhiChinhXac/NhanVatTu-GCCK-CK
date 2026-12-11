@@ -1359,7 +1359,7 @@ function stopScanner(tab) {
     function trySubmitBatch(tab, nguoi, items, batchId, attempt) {
       return callApi('submitBatch', { type: tab, nguoi: nguoi, items: items, batchId: batchId })
         .then(function (res) {
-          showToast(res.message, res.notFound > 0, res.notFound > 0 ? 7000 : 3000);
+          showToast(res.message);
         })
         .catch(function (err) {
           const msg = (err && err.message) || '';
