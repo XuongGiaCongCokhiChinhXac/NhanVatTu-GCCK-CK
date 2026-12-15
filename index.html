@@ -367,6 +367,23 @@
   .ht-del{width:26px;height:26px;border:none;border-radius:7px;background:#fee2e2;color:var(--danger);font-size:11px;cursor:pointer;}
   .ht-del:active{transform:scale(.92);}
   .ht-more{position:sticky; left:12px; width:calc(100vw - 24px); margin:12px 0 0 12px;}
+  .ht-pager{
+    position:sticky; left:12px; width:calc(100vw - 24px); margin:12px 0 0 12px;
+    display:flex; align-items:center; gap:6px;
+  }
+  .ht-pg{
+    flex:0 0 44px; height:44px; border:1.5px solid var(--border); border-radius:12px; background:#fff;
+    color:var(--accent-dark); font-size:15px; cursor:pointer;
+  }
+  .ht-pg:active{transform:scale(.94);}
+  .ht-pg:disabled{opacity:.35;}
+  .ht-pg-mid{flex:1; min-width:0; text-align:center;}
+  .ht-pg-mid select{
+    width:100%; height:44px; padding:0 10px; font-size:15px; font-weight:700; text-align:center; text-align-last:center;
+    border:1.5px solid var(--border); border-radius:12px; background:#fff; color:var(--text);
+    -webkit-appearance:none; appearance:none;
+  }
+  .ht-pg-mid small{display:block; margin-top:3px; font-size:11px; color:var(--muted);}
     .ht-stt{
     font-family:'Roboto',sans-serif;
     width:52px; padding:4px 2px; font-size:12px; font-weight:700; text-align:center;
@@ -729,6 +746,31 @@
         });
     }
 
+    // ====== Ghi bù xuống Sheet từ trình duyệt (không tốn UrlFetch) ======
+    let flushing = false;
+    async function flushPendingFromBrowser() {
+      if (flushing || document.hidden) return;
+      flushing = true;
+      try {
+        const tabs = ['nhan', 'giao'];
+        for (let i = 0; i < tabs.length; i++) {
+          const tab = tabs[i];
+          const rows = await sbRpc('vt_pending', { p_secret: SB_SECRET, p_type: tab, p_limit: 200 });
+          if (rows && rows.length) {
+            await callApi('writeRows', { type: tab, rows: rows });   // GS bỏ qua dòng đã có ID, không trùng
+            await sbRpc('vt_mark_synced', { p_secret: SB_SECRET, p_type: tab, p_ids: rows.map(function (r) { return r.id; }) });
+          }
+        }
+        // Dò lại các mục "Không tìm thấy": tối đa 15 phút/lần
+        const last = Number(localStorage.getItem('vt_rematch_at') || 0);
+        if (Date.now() - last > 15 * 60 * 1000) {
+          localStorage.setItem('vt_rematch_at', String(Date.now()));
+          await sbRpc('vt_rematch', { p_secret: SB_SECRET });
+        }
+      } catch (e) { /* lần sau thử lại */ }
+      flushing = false;
+    }
+
     let currentTab = 'nhan';
     let scanners = { giao: null, nhan: null };
     let scannerRunning = { giao: false, nhan: false };
@@ -771,6 +813,10 @@ let pending = loadPending(); // danh sách chờ lưu của từng tab (khôi ph
       });
 
       setupQuickEntry();
+
+      setTimeout(flushPendingFromBrowser, 4000);
+      setInterval(flushPendingFromBrowser, 5 * 60 * 1000);
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) flushPendingFromBrowser(); });
 
       // Khôi phục danh sách chờ lưu từ lần dùng trước
       renderPending('giao');
@@ -1593,9 +1639,9 @@ async function handlePhotos(tab, input) {
 }
 
     // ================= LỊCH SỬ: DẠNG BẢNG, XEM / SỬA / XOÁ =================
-    const HIST_PAGE = 200;
+    const HIST_PAGE = 100;   // số dòng mỗi trang
     const hist = {
-      tab: 'nhan', rows: [], matched: 0, limit: HIST_PAGE, query: '',
+      tab: 'nhan', rows: [], matched: 0, page: 1, pages: 1, query: '',
       edits: {}, dels: {},
       loading: false, saving: false, error: '', reqId: 0, timer: null
     };
@@ -1634,7 +1680,7 @@ async function handlePhotos(tab, input) {
     function openHistory() {
       ['giao', 'nhan'].forEach(function (t) { if (scannerRunning[t]) stopScanner(t); });
       hist.tab = currentTab;
-      hist.rows = []; hist.matched = 0; hist.limit = HIST_PAGE; hist.query = '';
+      hist.rows = []; hist.matched = 0; hist.page = 1; hist.pages = 1; hist.query = '';
       hist.edits = {}; hist.dels = {}; hist.error = '';
       document.getElementById('histSearch').value = '';
       document.getElementById('histTitle').textContent = (hist.tab === 'giao') ? 'Lịch sử giao hàng' : 'Lịch sử nhận vật tư';
@@ -1670,12 +1716,15 @@ async function handlePhotos(tab, input) {
       const id = ++hist.reqId;
       hist.loading = true; hist.error = '';
       renderHistory();
-      callApi('getHistory', { type: hist.tab, query: hist.query, limit: hist.limit }).then(function (res) {
+      callApi('getHistory', { type: hist.tab, query: hist.query, page: hist.page, pageSize: HIST_PAGE }).then(function (res) {
         if (id !== hist.reqId) return;
         hist.loading = false;
         hist.rows = res.rows || [];
         hist.matched = res.matched || 0;
+        hist.page = res.page || 1;
+        hist.pages = res.pages || 1;
         renderHistory();
+        document.getElementById('histBody').scrollTop = 0;   // sang trang mới thì cuộn lên đầu
       }).catch(function (err) {
         if (id !== hist.reqId) return;
         hist.loading = false;
@@ -1689,13 +1738,15 @@ async function handlePhotos(tab, input) {
       clearTimeout(hist.timer);
       hist.timer = setTimeout(function () {
         hist.query = document.getElementById('histSearch').value.trim();
-        hist.limit = HIST_PAGE;
+        hist.page = 1;
         loadHistoryRows();
       }, 400);
     }
 
-    function histLoadMore() {
-      hist.limit += HIST_PAGE;
+    function histGoPage(n) {
+      n = Math.min(Math.max(Number(n) || 1, 1), hist.pages);
+      if (n === hist.page || hist.loading) return;
+      hist.page = n;
       loadHistoryRows();
     }
 
@@ -1729,9 +1780,18 @@ async function handlePhotos(tab, input) {
         '<th>SL/ĐH</th><th>' + slLabel + '</th><th>Người</th><th>Ngày</th><th></th>' +
         '</tr></thead><tbody>' + hist.rows.map(histRowHtml).join('') + '</tbody></table>';
 
-      if (hist.matched > hist.rows.length) {
-        html += '<button class="btn btn-soft ht-more" onclick="histLoadMore()"><i class="fa-solid fa-angles-down"></i> Xem thêm (' +
-          (hist.matched - hist.rows.length) + ' mục)</button>';
+      if (hist.pages > 1) {
+        const from = (hist.page - 1) * HIST_PAGE + 1, to = from + hist.rows.length - 1;
+        let opts = '';
+        for (let p = 1; p <= hist.pages; p++) opts += '<option value="' + p + '"' + (p === hist.page ? ' selected' : '') + '>Trang ' + p + ' / ' + hist.pages + '</option>';
+        html += '<div class="ht-pager">' +
+          '<button class="ht-pg" ' + (hist.page <= 1 ? 'disabled ' : '') + 'onclick="histGoPage(1)" aria-label="Trang đầu"><i class="fa-solid fa-angles-left"></i></button>' +
+          '<button class="ht-pg" ' + (hist.page <= 1 ? 'disabled ' : '') + 'onclick="histGoPage(' + (hist.page - 1) + ')" aria-label="Trang trước"><i class="fa-solid fa-chevron-left"></i></button>' +
+          '<div class="ht-pg-mid"><select onchange="histGoPage(this.value)">' + opts + '</select>' +
+            '<small>Dòng ' + from + '–' + to + ' / ' + hist.matched + '</small></div>' +
+          '<button class="ht-pg" ' + (hist.page >= hist.pages ? 'disabled ' : '') + 'onclick="histGoPage(' + (hist.page + 1) + ')" aria-label="Trang sau"><i class="fa-solid fa-chevron-right"></i></button>' +
+          '<button class="ht-pg" ' + (hist.page >= hist.pages ? 'disabled ' : '') + 'onclick="histGoPage(' + hist.pages + ')" aria-label="Trang cuối"><i class="fa-solid fa-angles-right"></i></button>' +
+          '</div>';
       }
       body.innerHTML = html;
     }
