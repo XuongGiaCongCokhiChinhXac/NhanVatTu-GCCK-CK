@@ -686,6 +686,49 @@
         });
     }
 
+    // ====== GỌI THẲNG SUPABASE (không tốn hạn mức UrlFetch của Apps Script) ======
+    const SB_URL = 'https://dwrwvxtjraerrkzhzaqs.supabase.co';
+    const SB_KEY = 'sb_publishable_oZrP8Gf_ASPRMkQEQ6BBCw_s6vd1gGT';
+    const SB_SECRET = 'DOI-CHUOI-BI-MAT-VAT-TU';   // dán ĐÚNG chuỗi SB.SECRET trong code GS
+
+    function sbRpc(name, payload) {
+      return fetch(SB_URL + '/rest/v1/rpc/' + name, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY },
+        body: JSON.stringify(payload)
+      }).then(function (r) {
+        return r.text().then(function (t) {
+          if (!r.ok) { var m = t; try { m = JSON.parse(t).message || t; } catch (e) {} throw new Error(m); }
+          return t ? JSON.parse(t) : null;
+        });
+      });
+    }
+
+    function submitDirect(tab, nguoi, items, batchId) {
+      const clean = items.map(function (it) {
+        return {
+          lsx: String(it.lsx).trim(), stt: String(it.stt).trim(), msct: it.msct || '', tenChiTiet: it.tenChiTiet || '',
+          slDh: (it.slDh !== '' && it.slDh != null && !isNaN(Number(it.slDh))) ? Number(it.slDh) : '', sl: Number(it.sl)
+        };
+      });
+      return sbRpc('vt_submit', { p_secret: SB_SECRET, p_type: tab, p_batch: batchId, p_nguoi: nguoi, p_items: clean })
+        .then(function (res) {
+          const rows = (res && res.rows) || [];
+          const nf = rows.filter(function (r) { return r.tinh_trang === 'Không tìm thấy'; }).length;
+          // Ghi xuống Sheet ngầm; lỗi thì trigger 15 phút sẽ ghi bù
+          const todo = rows.filter(function (r) { return !r.sheet_synced; });
+          if (todo.length) {
+            callApi('writeRows', { type: tab, rows: todo })
+              .then(function () { return sbRpc('vt_mark_synced', { p_secret: SB_SECRET, p_type: tab, p_ids: todo.map(function (r) { return r.id; }) }); })
+              .catch(function () {});
+          }
+          return {
+            count: rows.length, notFound: nf,
+            message: 'Đã lưu ' + rows.length + ' mục thành công!' + (nf ? ' ' + nf + ' mục KHÔNG TÌM THẤY trong BOM.' : '')
+          };
+        });
+    }
+
     let currentTab = 'nhan';
     let scanners = { giao: null, nhan: null };
     let scannerRunning = { giao: false, nhan: false };
@@ -1357,9 +1400,9 @@ function stopScanner(tab) {
     }
 
     function trySubmitBatch(tab, nguoi, items, batchId, attempt) {
-      return callApi('submitBatch', { type: tab, nguoi: nguoi, items: items, batchId: batchId })
+      return submitDirect(tab, nguoi, items, batchId)
         .then(function (res) {
-          showToast(res.message);
+          showToast(res.message, res.notFound > 0, res.notFound > 0 ? 7000 : 3000);
         })
         .catch(function (err) {
           const msg = (err && err.message) || '';
