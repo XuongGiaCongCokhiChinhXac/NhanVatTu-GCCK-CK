@@ -814,7 +814,7 @@ let pending = loadPending(); // danh sách chờ lưu của từng tab (khôi ph
 
       setupQuickEntry();
 
-      setTimeout(flushPendingFromBrowser, 4000);
+      if (outbox.length) { showToast('Đang gửi tiếp ' + outbox.length + ' gói chưa lưu xong...', false, 3000, true); setTimeout(runOutbox, 1500); }
       setInterval(flushPendingFromBrowser, 5 * 60 * 1000);
       document.addEventListener('visibilitychange', function () { if (!document.hidden) flushPendingFromBrowser(); });
 
@@ -1417,54 +1417,87 @@ function stopScanner(tab) {
       }).join('');
     }
 
-           // ---- Lưu tất cả 1 lần: xoá danh sách chờ NGAY, ghi Sheet chạy NGẦM ----
+        // ---- Lưu tất cả: chia gói nhỏ + hộp thư đi (outbox) lưu trong máy ----
+    const CHUNK_SIZE = 8;     // số mục mỗi gói gửi lên Supabase
+    const MAX_RETRY  = 4;     // số lần thử lại mỗi gói
+    const OUTBOX_KEY = 'vt_outbox_v1';
+
+    let outbox = (function () {
+      try { const a = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); return Array.isArray(a) ? a : []; }
+      catch (e) { return []; }
+    })();
+    let outboxRunning = false;
+
+    function saveOutbox() { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox)); } catch (e) {} }
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function newBatchId() { return 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+
     function saveAll(tab) {
       const nguoi = document.getElementById(tab + '-nguoi').value.trim();
       if (!pending[tab].length) { showToast('Danh sách đang trống.', true); return; }
       if (!nguoi) { showToast('Vui lòng chọn người thực hiện.', true); return; }
-
       localStorage.setItem('vt_nguoi', nguoi);
 
       const items = pending[tab].slice();
       pending[tab] = [];
       renderPending(tab);
 
-      // Mã định danh lô: server dựa vào đây để không ghi trùng khi gửi lại
-      const batchId = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-      enqueueSave(function () { return trySubmitBatch(tab, nguoi, items, batchId, 0); });
+      // Chia thành các gói nhỏ; mỗi gói có batchId riêng (gửi lại không bị ghi trùng)
+      for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        outbox.push({ id: newBatchId(), tab: tab, nguoi: nguoi, items: items.slice(i, i + CHUNK_SIZE), tries: 0 });
+      }
+      saveOutbox();      // lưu vào máy: thoát app giữa chừng cũng không mất
+      runOutbox();
     }
 
-    // Tự thử lại tối đa 2 lần nếu lỗi là do hệ thống đang bận (tranh chấp khóa tạm thời),
-    // thay vì bắt người dùng tự bấm lưu lại ngay.
-    const MAX_RETRY = 4; // số lần tự thử lại khi hệ thống bận / mất mạng thoáng qua
+    async function runOutbox() {
+      if (outboxRunning) return;
+      outboxRunning = true;
+      let saved = 0, notFound = 0, failed = 0;
+      try {
+        while (outbox.length) {
+          const job = outbox[0];
+          try {
+            showToast('Đang lưu... còn ' + outbox.length + ' gói', false, 20000, true);
+            const res = await submitDirect(job.tab, job.nguoi, job.items, job.id);
+            saved += res.count; notFound += res.notFound;
+            outbox.shift(); saveOutbox();
+          } catch (err) {
+            const msg = (err && err.message) || '';
 
-    // Hàng đợi lưu: các lượt lưu trên máy này chạy lần lượt, không tự tranh khóa của nhau
-    let saveChain = Promise.resolve();
-    function enqueueSave(fn) {
-      saveChain = saveChain.then(fn).catch(function () {});
-      return saveChain;
-    }
+            // Quá thời gian xử lý -> chia đôi gói rồi thử lại ngay (không chờ, không đập lại cả cục)
+            if (/statement timeout|canceling statement/i.test(msg) && job.items.length > 1) {
+              const h = Math.ceil(job.items.length / 2);
+              outbox.splice(0, 1,
+                { id: job.id + 'a', tab: job.tab, nguoi: job.nguoi, items: job.items.slice(0, h), tries: 0 },
+                { id: job.id + 'b', tab: job.tab, nguoi: job.tab === job.tab ? job.nguoi : job.nguoi, items: job.items.slice(h), tries: 0 });
+              saveOutbox();
+              continue;
+            }
 
-    function trySubmitBatch(tab, nguoi, items, batchId, attempt) {
-      return submitDirect(tab, nguoi, items, batchId)
-        .then(function (res) {
-          showToast(res.message, res.notFound > 0, res.notFound > 0 ? 7000 : 3000);
-        })
-        .catch(function (err) {
-          const msg = (err && err.message) || '';
-          // Gửi lại an toàn vì server đã chống ghi trùng bằng batchId
-          const retryable = /bận|khóa|lock|timeout|failed to fetch|load failed|network/i.test(msg);
-          if (retryable && attempt < MAX_RETRY) {
-            const wait = 1500 * (attempt + 1) + Math.floor(Math.random() * 1000);
-            showToast('Hệ thống đang bận, đang tự lưu lại (' + (attempt + 1) + '/' + MAX_RETRY + ')...', false, wait + 2000, true);
-            return new Promise(function (r) { setTimeout(r, wait); }).then(function () {
-              return trySubmitBatch(tab, nguoi, items, batchId, attempt + 1);
-            });
+            job.tries = (job.tries || 0) + 1;
+            const retryable = /bận|khóa|lock|timeout|failed to fetch|load failed|network|502|503|504/i.test(msg);
+            if (retryable && job.tries < MAX_RETRY) {
+              saveOutbox();
+              const wait = 1500 * job.tries + Math.floor(Math.random() * 800);
+              showToast('Mạng/hệ thống chậm, đang thử lại (' + job.tries + '/' + MAX_RETRY + ')...', false, wait + 1500, true);
+              await sleep(wait);
+              continue;
+            }
+
+            // Hết cách: trả riêng gói này về danh sách chờ (các gói đã lưu thì giữ nguyên)
+            pending[job.tab] = job.items.concat(pending[job.tab]);
+            renderPending(job.tab);
+            outbox.shift(); saveOutbox();
+            failed += job.items.length;
+            showToast('Lỗi: ' + msg, true, 5000);
+            await sleep(800);
           }
-          pending[tab] = items.concat(pending[tab]);
-          renderPending(tab);
-          showToast('Lưu thất bại, đã trả ' + items.length + ' mục về danh sách chờ. ' + msg, true, 6000);
-        });
+        }
+      } finally { outboxRunning = false; }
+
+      if (failed) showToast('Đã lưu ' + saved + ' mục. ' + failed + ' mục lưu lỗi, đã trả về danh sách chờ, bấm Lưu lại.', true, 7000);
+      else if (saved) showToast('Đã lưu ' + saved + ' mục thành công!' + (notFound ? ' ' + notFound + ' mục KHÔNG TÌM THẤY trong BOM.' : ''), notFound > 0, notFound > 0 ? 7000 : 3500);
     }
 
     function resetForm(tab) {
